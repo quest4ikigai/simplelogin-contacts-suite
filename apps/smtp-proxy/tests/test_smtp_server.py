@@ -2941,6 +2941,81 @@ class SmtpServerTests(unittest.IsolatedAsyncioTestCase):
             blocking_resolver.release.set()
             await proxy.stop()
 
+    async def test_capacity_slot_is_not_released_between_resolution_and_forwarding(
+        self,
+    ):
+        # P1 follow-up: the previous fix transferred the capacity slot
+        # to the resolver's own concurrent.futures.Future *eagerly*,
+        # before awaiting it, on every submission -- not only on
+        # disconnect. That future's completion callback released the
+        # slot the instant resolution finished, even for a client that
+        # never disconnected and whose submission still had forwarding
+        # left to do: a real window where _in_flight_submissions read 0
+        # while a message was still being processed, letting new
+        # submissions through beyond the configured limit. The slot
+        # must stay held continuously from admission through
+        # forwarding for a normally-connected client; transferring
+        # ownership to a stage's background future/task must happen
+        # only in direct response to a genuine cancellation, never
+        # eagerly.
+        blocking_resolver = BlockingResolver()
+        blocking_forwarder = BlockingForwarder(AlwaysSucceedsForwarder())
+        proxy = SmtpProxyServer(
+            local_smtp_config(
+                host="127.0.0.1",
+                port=0,
+                require_auth=False,
+                dry_run=False,
+                max_concurrent_submissions=1,
+            ),
+            reverse_alias_resolver=blocking_resolver,
+            forwarder=blocking_forwarder,
+        )
+        await proxy.start()
+        try:
+            msg = EmailMessage()
+            msg["From"] = "sender@example.com"
+            msg["To"] = "alice@example.com"
+            msg["X-SimpleLogin-Alias"] = "shopping@example.com"
+            msg.set_content("classroom announcement")
+
+            loop = asyncio.get_running_loop()
+            send_future = loop.run_in_executor(
+                None, submit_message, proxy.port, msg, ["alice@example.com"]
+            )
+
+            resolution_started = await loop.run_in_executor(
+                None, blocking_resolver.started.wait, 2.0
+            )
+            self.assertTrue(resolution_started, "resolver was never invoked")
+            self.assertEqual(proxy.handler._in_flight_submissions, 1)
+
+            blocking_resolver.release.set()
+
+            forwarding_started = await loop.run_in_executor(
+                None, blocking_forwarder.started.wait, 2.0
+            )
+            self.assertTrue(forwarding_started, "forward() never started")
+            # The client never disconnected and the submission has not
+            # finished (forwarding is still blocked): the slot must
+            # still be held, not released just because resolution's own
+            # background future completed.
+            self.assertEqual(
+                proxy.handler._in_flight_submissions,
+                1,
+                "slot was released between resolution finishing and forwarding "
+                "completing, even though the client is still connected",
+            )
+
+            blocking_forwarder.release.set()
+            result = await asyncio.wait_for(send_future, timeout=3.0)
+            self.assertEqual(result[0], 250)
+            self.assertEqual(proxy.handler._in_flight_submissions, 0)
+        finally:
+            blocking_resolver.release.set()
+            blocking_forwarder.release.set()
+            await proxy.stop()
+
     async def test_server_remains_responsive_while_recipient_resolution_is_blocked(self):
         blocking_resolver = BlockingResolver()
         proxy = SmtpProxyServer(

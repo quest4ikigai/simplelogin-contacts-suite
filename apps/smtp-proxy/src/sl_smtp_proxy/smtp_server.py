@@ -88,53 +88,52 @@ _AT_CAPACITY_RESPONSE = (
 
 class _CapacitySlot:
     """Owns exactly one max_concurrent_submissions slot and guarantees
-    it is released exactly once, handing ownership off between
-    whichever background future/task is currently doing real,
-    uncancellable work for this submission -- alias refresh, recipient
-    resolution, or the final shielded claim-and-forward -- and back to
-    handle_DATA's own coroutine in between those stages.
+    it is released exactly once.
 
-    A client disconnect cancels handle_DATA's own await at whichever
-    stage it is currently in, but that cancellation does not stop a
-    worker thread that has already started running. This only holds,
-    though, for the *real* concurrent.futures.Future an executor
-    submission returns: cancelling the asyncio Future that
-    loop.run_in_executor()/asyncio.wrap_future() hands back to the
-    caller always succeeds immediately, whether or not the underlying
-    thread has started -- it is a plain asyncio Future, not the
-    concurrent one, so its own cancel() does not check "is this already
-    running" the way concurrent.futures.Future.cancel() does. Tracking
-    ownership via that asyncio-level wrapper would therefore release
-    the slot the moment a disconnect cancels it, exactly as if nothing
-    had been fixed. transfer_to() must be given the raw
-    concurrent.futures.Future (or, for the final forwarding stage, the
-    asyncio Task that asyncio.shield() protects from this exact kind of
-    cancellation) so the slot stays held for as long as the real work
-    is genuinely still running, however long handle_DATA's own
-    processing already took or however it ends. If the slot were
-    released whenever handle_DATA's own coroutine exits -- including by
-    that kind of cancellation -- a client could submit a unique message
-    and disconnect immediately, over and over, freeing the slot again
-    within milliseconds each time while the actual background work (at
-    whichever stage it was in) keeps piling up unbounded: the exact
-    resource-exhaustion path max_concurrent_submissions exists to
-    close.
+    By default the slot is implicitly owned by handle_DATA's own
+    coroutine: as long as that coroutine keeps running normally --
+    including awaiting alias refresh, recipient resolution, or the
+    final forward, whatever order and however long each takes -- no
+    special bookkeeping is needed, because the slot is simply released
+    once that coroutine returns or raises. transfer_to() is for the
+    one case that default does not cover: the coroutine being cancelled
+    (a client disconnect) *while* one of those stages' underlying work
+    is still genuinely running in the background and will keep running
+    regardless -- a worker thread for alias refresh/resolution, or (via
+    asyncio.shield) the claim-and-forward task once the client is gone
+    but the message has not yet actually been sent. Call it only from
+    inside an `except asyncio.CancelledError:` handler wrapping that
+    stage's await, passing the future/task still doing the real work,
+    then re-raise: this hands the slot off to whichever entity is
+    actually still consuming the resources max_concurrent_submissions
+    exists to bound, to be released only once that entity's own work
+    finishes, however long that takes.
 
-    Calling transfer_to() again for a later stage, once the previous
-    one has already finished successfully, correctly hands ownership on
-    without releasing in between: a completion callback only releases
-    if it is still the current owner *and* the slot has not already
-    been released, so a stale callback from an earlier,
-    already-superseded owner is a no-op.
+    transfer_to() must NOT be called eagerly, before awaiting -- doing
+    so was an earlier version of this fix, and it was wrong: a
+    completion callback on a future/task (registered via
+    add_done_callback) fires as soon as that future/task is marked
+    done, which happens the instant the *handed-back* future finishes,
+    not when the *submission* is done with it. For an executor's
+    concurrent.futures.Future specifically, that handoff means the
+    slot could be released while handle_DATA's own coroutine is still
+    very much alive and about to move on to the next stage (forwarding),
+    reopening capacity for new submissions beyond the configured limit
+    even though nothing was actually abandoned. Calling transfer_to()
+    only in response to a genuine cancellation avoids that: in the
+    normal (non-cancelled) path it is simply never called, and the
+    slot's implicit, single owner (handle_DATA's own coroutine) is the
+    only thing that can ever release it.
 
-    That "already released" check matters even when there is only one
-    transfer: once the owner's own completion callback has released
-    the slot, handle_DATA's own coroutine can still wake up afterwards
-    (a disconnect's cancellation request on an asyncio-level await is
-    only delivered once that await's future actually finishes) and
-    reach its finally block with _owner already back to None -- which,
-    without an explicit released flag, would be indistinguishable from
-    "never transferred" and release the slot a second time.
+    Why the raw concurrent.futures.Future, not the asyncio Future that
+    loop.run_in_executor()/asyncio.wrap_future() hand back: cancelling
+    that asyncio-level wrapper always succeeds immediately, whether or
+    not the underlying thread has started, because it is a plain
+    asyncio Future with no notion of "is this already running" -- only
+    concurrent.futures.Future.cancel() checks that, correctly refusing
+    once the real call is underway. Transferring to the asyncio wrapper
+    would therefore release the slot the instant a disconnect cancels
+    it, exactly as if nothing had been fixed.
 
     A concurrent.futures.Future's done callbacks run in whichever
     thread marks it done -- typically a worker thread, not the event
@@ -143,31 +142,26 @@ class _CapacitySlot:
     state directly from the callback.
     """
 
-    __slots__ = ("_handler", "_loop", "_owner", "_released")
+    __slots__ = ("_handler", "_loop", "_transferred")
 
     def __init__(self, handler: "SmtpProxyHandler"):
         self._handler = handler
         self._loop = asyncio.get_running_loop()
-        self._owner = None
-        self._released = False
+        self._transferred = False
 
     def transfer_to(self, owner) -> None:
-        self._owner = owner
-        owner.add_done_callback(functools.partial(self._on_owner_done, owner))
+        self._transferred = True
+        owner.add_done_callback(self._on_owner_done)
 
-    def release_if_unowned(self) -> None:
-        if self._owner is None and not self._released:
-            self._released = True
+    def release_if_not_transferred(self) -> None:
+        if not self._transferred:
             self._handler._in_flight_submissions -= 1
 
-    def _on_owner_done(self, owner, _future=None) -> None:
-        self._loop.call_soon_threadsafe(self._release_if_current_owner, owner)
+    def _on_owner_done(self, _owner=None) -> None:
+        self._loop.call_soon_threadsafe(self._release)
 
-    def _release_if_current_owner(self, owner) -> None:
-        if self._owner is owner and not self._released:
-            self._owner = None
-            self._released = True
-            self._handler._in_flight_submissions -= 1
+    def _release(self) -> None:
+        self._handler._in_flight_submissions -= 1
 
 
 def _swallow_task_exception(task: "asyncio.Task") -> None:
@@ -443,32 +437,38 @@ class SmtpProxyHandler:
         try:
             return await self._process_data(correlation_id, peer, envelope, slot)
         finally:
-            # No-op if the submission is currently owned by a
-            # background future/task (alias refresh, resolution, or
-            # the shielded forwarding task): whichever one owns the
-            # slot releases it, regardless of whether (or how) this
-            # await itself ends -- see _CapacitySlot's docstring.
-            slot.release_if_unowned()
+            # No-op if a cancellation during processing already handed
+            # the slot off to a still-running background future/task
+            # (alias refresh, resolution, or the shielded forwarding
+            # task): that entity's own completion releases it instead,
+            # however long that takes -- see _CapacitySlot's docstring.
+            # In every other case -- normal completion, or an exception
+            # that was not a disconnect-triggered cancellation -- this
+            # coroutine was the slot's only owner throughout, so this is
+            # the only release.
+            slot.release_if_not_transferred()
 
     async def _run_tracked(self, slot: "_CapacitySlot", executor, func):
         # Submitting to the executor directly (rather than
-        # `await loop.run_in_executor(executor, func)`) and transferring
-        # the capacity slot to the *raw* concurrent.futures.Future is
-        # deliberate: that object's cancel() correctly refuses once
-        # func() is already running in a worker thread, so its done
-        # callbacks fire only when the real work actually finishes --
-        # unlike the asyncio Future that run_in_executor()/wrap_future()
-        # return to us below, which asyncio.Task.cancel() marks done
-        # immediately on a client disconnect regardless of whether the
-        # thread has started. Awaiting that asyncio Future still lets
-        # cancellation propagate out of this call exactly as it would
-        # without this wrapper; only the capacity slot's release is
-        # decoupled from it, tied instead to the concurrent Future's own
-        # completion -- see _CapacitySlot's docstring.
+        # `await loop.run_in_executor(executor, func)`), so that if this
+        # await is cancelled we have the raw concurrent.futures.Future
+        # on hand to transfer the capacity slot to: unlike the asyncio
+        # Future that run_in_executor()/wrap_future() return to us
+        # below, which asyncio.Task.cancel() marks done immediately on
+        # a client disconnect regardless of whether the underlying
+        # thread has started, the concurrent.futures.Future's cancel()
+        # correctly refuses once func() is already running -- so its
+        # done callbacks only fire once the real work actually
+        # finishes. See _CapacitySlot's docstring for why the transfer
+        # itself only happens here, in response to a genuine
+        # cancellation, rather than eagerly before every await.
         loop = asyncio.get_running_loop()
         concurrent_future = executor.submit(func)
-        slot.transfer_to(concurrent_future)
-        return await asyncio.wrap_future(concurrent_future, loop=loop)
+        try:
+            return await asyncio.wrap_future(concurrent_future, loop=loop)
+        except asyncio.CancelledError:
+            slot.transfer_to(concurrent_future)
+            raise
 
     async def _process_data(
         self, correlation_id: str, peer: str, envelope, slot: "_CapacitySlot"
@@ -695,14 +695,16 @@ class SmtpProxyHandler:
             self._pending_forward_tasks.add(outcome_task)
             outcome_task.add_done_callback(self._pending_forward_tasks.discard)
             outcome_task.add_done_callback(_swallow_task_exception)
-            # From here on, the capacity slot belongs to outcome_task,
-            # not to this coroutine: a client disconnect cancels only
-            # the await below, never the shielded task itself, and the
-            # slot must stay held for as long as that task is actually
-            # still running -- see _CapacitySlot's docstring.
-            slot.transfer_to(outcome_task)
             try:
                 return await asyncio.shield(outcome_task)
+            except asyncio.CancelledError:
+                # A client disconnect cancels only this await, never
+                # the shielded task itself, which keeps running
+                # regardless. Hand the capacity slot off to it so it
+                # stays held for as long as that task is actually
+                # still running -- see _CapacitySlot's docstring.
+                slot.transfer_to(outcome_task)
+                raise
             except UpstreamForwardingError as exc:
                 if exc.ambiguous_delivery:
                     # The connection to upstream was lost or timed out

@@ -130,27 +130,36 @@ Raise it if legitimate concurrent load routinely hits the default of 20;
 lower it (or lower `SMTP_PROXY_MAX_MESSAGE_BYTES`) to trade throughput for
 a smaller worst-case memory ceiling.
 
-A submission holds its slot for as long as its underlying work is
-genuinely still in progress, not merely for as long as the submitting
-client stays connected. This covers every stage that can run in a
-worker thread after a client disconnect: alias refresh and recipient
-resolution (both run via a thread-pool executor), and, once forwarding
-begins, claiming the fingerprint reservation together with the network
-forward, which run as a single shielded task (see "Delivery-state
-handling" below) specifically so a client disconnect does not abandon
-them. At each of these stages the slot is handed off to whichever
-future or task is actually doing the work, rather than released when
-the client goes away; cancelling the awaiting coroutine does not stop a
-worker thread that has already started, so the hand-off has to track
-the underlying thread-pool future directly; the slot is released only
-once that future -- or, for forwarding, the shielded task -- actually
-finishes. Releasing the slot on disconnect instead would have reopened
-exactly the resource-exhaustion path this setting exists to close: a
-client could submit a unique message and disconnect immediately, over
-and over, freeing a slot again within milliseconds each time while the
-actual background work (and the memory, and for resolution the live
-SimpleLogin API calls, each instance of it holds) piled up unbounded
-regardless of the configured limit.
+A submission holds its slot continuously from admission through
+forwarding, including alias refresh and recipient resolution (each run
+via a thread-pool executor) in between: in the normal case, where the
+submitting client stays connected throughout, the slot is simply owned
+by the one coroutine processing the submission end to end, with no
+extra bookkeeping. The one case that needs more than that is a client
+disconnect while one of those stages' underlying work is still
+genuinely running in the background and will keep running regardless
+-- a worker thread for alias refresh/resolution, or (via
+`asyncio.shield`, see "Delivery-state handling" below) the
+claim-and-forward task once the client is gone but the message has not
+yet actually been sent. Only then is the slot explicitly handed off to
+whichever future or task is actually still doing that work, to be
+released once it finishes, however long that takes; the hand-off has to
+track the underlying thread-pool future directly, since cancelling the
+awaiting coroutine does not stop a worker thread that has already
+started. Doing that hand-off *unconditionally*, on every submission and
+not only a disconnected one, was tried and found wrong: a background
+future's own completion callback would then release the slot the
+instant that one stage finished, even for a client that never
+disconnected and whose submission still had later stages left to do --
+reopening capacity for new submissions while the first one was still
+very much in flight. Releasing the slot on disconnect instead of
+transferring it would have reopened the original resource-exhaustion
+path this setting exists to close: a client could submit a unique
+message and disconnect immediately, over and over, freeing a slot again
+within milliseconds each time while the actual background work (and the
+memory, and for resolution the live SimpleLogin API calls, each
+instance of it holds) piled up unbounded regardless of the configured
+limit.
 
 The duplicate-suppression cache (below) gets its own small, fixed-size
 worker pool for the same reason resolution and forwarding do: SQLite can
