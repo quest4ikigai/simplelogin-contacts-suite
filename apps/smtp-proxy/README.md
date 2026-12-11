@@ -132,17 +132,25 @@ a smaller worst-case memory ceiling.
 
 A submission holds its slot for as long as its underlying work is
 genuinely still in progress, not merely for as long as the submitting
-client stays connected: once forwarding begins, claiming the fingerprint
-reservation and the network forward both run as a single shielded task
-(see "Delivery-state handling" below) specifically so a client
-disconnect does not abandon them, and the slot is transferred to that
-same task rather than released when the client goes away. Releasing it
-on disconnect instead would have reopened exactly the resource-exhaustion
-path this setting exists to close: a client could submit a unique
-message and disconnect immediately, over and over, freeing a slot again
-within milliseconds each time while the actual background work (and the
-memory each instance of it holds) piled up unbounded regardless of the
-configured limit.
+client stays connected. This covers every stage that can run in a
+worker thread after a client disconnect: alias refresh and recipient
+resolution (both run via a thread-pool executor), and, once forwarding
+begins, claiming the fingerprint reservation together with the network
+forward, which run as a single shielded task (see "Delivery-state
+handling" below) specifically so a client disconnect does not abandon
+them. At each of these stages the slot is handed off to whichever
+future or task is actually doing the work, rather than released when
+the client goes away; cancelling the awaiting coroutine does not stop a
+worker thread that has already started, so the hand-off has to track
+the underlying thread-pool future directly; the slot is released only
+once that future -- or, for forwarding, the shielded task -- actually
+finishes. Releasing the slot on disconnect instead would have reopened
+exactly the resource-exhaustion path this setting exists to close: a
+client could submit a unique message and disconnect immediately, over
+and over, freeing a slot again within milliseconds each time while the
+actual background work (and the memory, and for resolution the live
+SimpleLogin API calls, each instance of it holds) piled up unbounded
+regardless of the configured limit.
 
 The duplicate-suppression cache (below) gets its own small, fixed-size
 worker pool for the same reason resolution and forwarding do: SQLite can

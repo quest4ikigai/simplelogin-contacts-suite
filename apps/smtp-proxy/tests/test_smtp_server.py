@@ -2870,6 +2870,77 @@ class SmtpServerTests(unittest.IsolatedAsyncioTestCase):
             blocking_forwarder.release.set()
             await proxy.stop()
 
+    async def test_capacity_slot_is_held_until_resolution_finishes_despite_disconnect(
+        self,
+    ):
+        # Regular-review follow-up to the finding above: the fix there
+        # only covered the final, shielded forwarding task. Recipient
+        # resolution runs earlier, in its own worker thread via
+        # loop.run_in_executor(), and a client disconnect during that
+        # stage cancelled handle_DATA's own coroutine the same way --
+        # but cancelling the asyncio-level future that
+        # run_in_executor() hands back always succeeds immediately,
+        # even though the real worker thread is still running and
+        # still holding the full message. The slot was therefore
+        # released the moment the client disconnected, not when the
+        # resolver thread actually finished, letting an attacker
+        # recycle the single admission slot via rapid disconnects
+        # while real resolution work (and SimpleLogin API calls) piled
+        # up behind it, unbounded by max_concurrent_submissions.
+        blocking_resolver = BlockingResolver()
+        proxy = SmtpProxyServer(
+            local_smtp_config(
+                host="127.0.0.1",
+                port=0,
+                require_auth=False,
+                dry_run=False,
+                max_concurrent_submissions=1,
+            ),
+            reverse_alias_resolver=blocking_resolver,
+        )
+        await proxy.start()
+        try:
+            msg = EmailMessage()
+            msg["From"] = "sender@example.com"
+            msg["To"] = "alice@example.com"
+            msg["X-SimpleLogin-Alias"] = "shopping@example.com"
+            msg.set_content("classroom announcement")
+
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(
+                None, submit_message_and_disconnect, proxy.port, msg, ["alice@example.com"]
+            )
+            started = await loop.run_in_executor(None, blocking_resolver.started.wait, 2.0)
+            self.assertTrue(started, "resolver was never invoked")
+
+            # The submitting client is gone, but the resolver thread is
+            # still running: the single admission slot must still be
+            # held, not released just because the client disconnected.
+            self.assertEqual(proxy.handler._in_flight_submissions, 1)
+
+            second_msg = EmailMessage()
+            second_msg["From"] = "sender@example.com"
+            second_msg["To"] = "bob@example.com"
+            second_msg["X-SimpleLogin-Alias"] = "shopping@example.com"
+            second_msg.set_content("a second, unrelated message")
+            second_result = await loop.run_in_executor(
+                None, submit_message, proxy.port, second_msg, ["bob@example.com"]
+            )
+            self.assertEqual(second_result[0], 451)
+            self.assertIn("capacity", second_result[1].lower())
+
+            blocking_resolver.release.set()
+
+            self.assertTrue(
+                await _wait_until_async(
+                    lambda: proxy.handler._in_flight_submissions == 0, timeout=2.0
+                ),
+                "capacity slot was never released once resolution finished",
+            )
+        finally:
+            blocking_resolver.release.set()
+            await proxy.stop()
+
     async def test_server_remains_responsive_while_recipient_resolution_is_blocked(self):
         blocking_resolver = BlockingResolver()
         proxy = SmtpProxyServer(
